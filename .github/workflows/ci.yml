@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell script syntax
+        run: |
+          bash -n bin/erwache
+          bash -n install.sh
+
+      - name: Build erwache-lid-sentinel
+        run: |
+          swiftc -O \
+            -framework CoreGraphics \
+            -framework IOKit \
+            -F /System/Library/PrivateFrameworks \
+            -framework DisplayServices \
+            src/erwache-lid-sentinel.swift \
+            -o erwache-lid-sentinel

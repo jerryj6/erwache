@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# erwache - Lightweight macOS keep-awake, anti-sleep & lid dimming sentinel
+# ==============================================================================
+# Modes:
+#   - Normal mode: 'erwache'
+#     Anti-sleep (closed-lid wake), display awake, zero idle sleep.
+#   - Max mode: 'erwache max' (or 'erwache --max')
+#     Maximum performance: anti-sleep, zero display/system/disk sleep,
+#     low power mode disabled for full CPU/GPU throughput.
+#
+# Smart Lid Dimming Sentinel:
+#   Reads the hardware Lid Angle Sensor (LAS) and clamshell state.
+#   When closing past 45 deg, smoothly dims display & keyboard backlight to 0.0
+#   at <= 5 deg without disconnecting the display or GPU. When reopening,
+#   smoothly restores brightness to your previous baseline.
+#
+# Press Ctrl+C at any time to quit and restore all previous power settings.
+# ==============================================================================
+set -euo pipefail
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/erwache"
+STATE_FILE="$STATE_DIR/state.json"
+PID_FILE="$STATE_DIR/erwache.pid"
+SENTINEL_BIN="${ERWACHE_SENTINEL_BIN:-$HOME/.local/bin/erwache-lid-sentinel}"
+
+show_help() {
+    cat << EOF
+erwache - macOS keep-awake, anti-sleep & lid dimming sentinel
+
+USAGE:
+  erwache [max] [DURATION]
+  erwache --status
+  erwache --restore
+
+MODES:
+  erwache            Normal mode: keeps screen and Mac awake (clamshell / lid closed)
+  erwache max        Max mode: anti-sleep + zero disk sleep + low power mode OFF
+
+SMART LID SENSING:
+  Reads your MacBook's Lid Angle Sensor (LAS) and clamshell state.
+  When closing past 45 deg, smoothly fades display & keyboard backlight to 0.0
+  at 5 deg. When reopening, smoothly restores brightness to your previous level.
+
+OPTIONS:
+  DURATION           Optional time limit (e.g. 30m, 2h, 45s, 60). Defaults to indefinite.
+  --status           Show current pmset power state and active session info
+  --restore          Emergency reset: restores saved or safe default power settings
+  -h, --help         Show this help menu
+
+EXAMPLES:
+  erwache            # Normal keep-awake until Ctrl+C
+  erwache max        # Maximum performance keep-awake until Ctrl+C
+  erwache 45m        # Normal mode for 45 minutes
+  erwache max 2h     # Max mode for 2 hours
+EOF
+}
+
+# ------------------------------------------------------------------------------
+# Helpers & State
+# ------------------------------------------------------------------------------
+MODE="normal"
+DURATION=0
+CAFFEINATE_PID=""
+SENTINEL_PID=""
+
+parse_duration() {
+    local input="$1"
+    if [[ "$input" =~ ^[0-9]+$ ]]; then
+        echo "$((input * 60))"
+        return
+    fi
+    local h=0 m=0 s=0
+    if [[ "$input" =~ ([0-9]+)h ]]; then h="${BASH_REMATCH[1]}"; fi
+    if [[ "$input" =~ ([0-9]+)m ]]; then m="${BASH_REMATCH[1]}"; fi
+    if [[ "$input" =~ ([0-9]+)s ]]; then s="${BASH_REMATCH[1]}"; fi
+    local total=$((h * 3600 + m * 60 + s))
+    if (( total <= 0 )); then
+        echo "Error: Invalid duration format '$input'." >&2
+        exit 1
+    fi
+    echo "$total"
+}
+
+format_duration() {
+    local total="$1"
+    local h=$((total / 3600))
+    local m=$(((total % 3600) / 60))
+    local s=$((total % 60))
+    local out=""
+    if (( h > 0 )); then out+="${h}h"; fi
+    if (( m > 0 )); then out+="${out:+ }${m}m"; fi
+    if (( s > 0 )) || [[ -z "$out" ]]; then out+="${out:+ }${s}s"; fi
+    echo "$out"
+}
+
+read_current_state() {
+    local pmset_custom pmset_g bat_section ac_section
+    pmset_custom="$(/usr/bin/pmset -g custom 2>/dev/null || true)"
+    pmset_g="$(/usr/bin/pmset -g 2>/dev/null || true)"
+
+    ORIG_DISABLESLEEP="$(echo "$pmset_g" | awk '/SleepDisabled/ {print $2}')"
+    ORIG_DISABLESLEEP="${ORIG_DISABLESLEEP:-0}"
+
+    bat_section="$(echo "$pmset_custom" | awk '/Battery Power:/,/AC Power:/')"
+    ORIG_BAT_DISPLAYSLEEP="$(echo "$bat_section" | awk '/displaysleep/ {print $2}')"
+    ORIG_BAT_SLEEP="$(echo "$bat_section" | awk '/^ sleep/ {print $2}')"
+    ORIG_BAT_DISKSLEEP="$(echo "$bat_section" | awk '/disksleep/ {print $2}')"
+    ORIG_BAT_LPM="$(echo "$bat_section" | awk '/lowpowermode/ {print $2}')"
+
+    ac_section="$(echo "$pmset_custom" | awk '/AC Power:/,/^$/')"
+    ORIG_AC_DISPLAYSLEEP="$(echo "$ac_section" | awk '/displaysleep/ {print $2}')"
+    ORIG_AC_SLEEP="$(echo "$ac_section" | awk '/^ sleep/ {print $2}')"
+    ORIG_AC_DISKSLEEP="$(echo "$ac_section" | awk '/disksleep/ {print $2}')"
+    ORIG_AC_LPM="$(echo "$ac_section" | awk '/lowpowermode/ {print $2}')"
+
+    # Safe defaults fallback
+    ORIG_BAT_DISPLAYSLEEP="${ORIG_BAT_DISPLAYSLEEP:-10}"
+    ORIG_AC_DISPLAYSLEEP="${ORIG_AC_DISPLAYSLEEP:-10}"
+    ORIG_BAT_SLEEP="${ORIG_BAT_SLEEP:-15}"
+    ORIG_AC_SLEEP="${ORIG_AC_SLEEP:-15}"
+    ORIG_BAT_DISKSLEEP="${ORIG_BAT_DISKSLEEP:-10}"
+    ORIG_AC_DISKSLEEP="${ORIG_AC_DISKSLEEP:-10}"
+    ORIG_BAT_LPM="${ORIG_BAT_LPM:-0}"
+    ORIG_AC_LPM="${ORIG_AC_LPM:-0}"
+}
+
+do_restore() {
+    local r_ds="${1:-0}"
+    local r_b_disp="${2:-10}"
+    local r_a_disp="${3:-10}"
+    local r_b_sleep="${4:-15}"
+    local r_a_sleep="${5:-15}"
+    local r_b_disk="${6:-10}"
+    local r_a_disk="${7:-10}"
+    local r_b_lpm="${8:-0}"
+    local r_a_lpm="${9:-0}"
+
+    sudo /usr/bin/pmset -a disablesleep "$r_ds" 2>/dev/null || true
+    sudo /usr/bin/pmset \
+        -b displaysleep "$r_b_disp" sleep "$r_b_sleep" disksleep "$r_b_disk" lowpowermode "$r_b_lpm" \
+        -c displaysleep "$r_a_disp" sleep "$r_a_sleep" disksleep "$r_a_disk" lowpowermode "$r_a_lpm" 2>/dev/null || true
+
+    rm -f "$STATE_FILE" "$PID_FILE"
+    echo "erwache: restored"
+}
+
+restore_saved() {
+    if [[ -f "$STATE_FILE" ]]; then
+        local r_ds r_b_disp r_a_disp r_b_sleep r_a_sleep r_b_disk r_a_disk r_b_lpm r_a_lpm
+        r_ds="$(grep -o '"disablesleep": *[0-9]*' "$STATE_FILE" | awk '{print $2}')"
+        r_b_disp="$(grep -o '"bat_displaysleep": *[0-9]*' "$STATE_FILE" | awk '{print $2}')"
+        r_a_disp="$(grep -o '"ac_displaysleep": *[0-9]*' "$STATE_FILE" | awk '{print $2}')"
+        r_b_sleep="$(grep -o '"bat_sleep": *[0-9]*' "$STATE_FILE" | awk '{print $2}')"
+        r_a_sleep="$(grep -o '"ac_sleep": *[0-9]*' "$STATE_FILE" | awk '{print $2}')"
+        r_b_disk="$(grep -o '"bat_disksleep": *[0-9]*' "$STATE_FILE" | awk '{print $2}')"
+        r_a_disk="$(grep -o '"ac_disksleep": *[0-9]*' "$STATE_FILE" | awk '{print $2}')"
+        r_b_lpm="$(grep -o '"bat_lpm": *[0-9]*' "$STATE_FILE" | awk '{print $2}')"
+        r_a_lpm="$(grep -o '"ac_lpm": *[0-9]*' "$STATE_FILE" | awk '{print $2}')"
+
+        do_restore "${r_ds:-0}" "${r_b_disp:-10}" "${r_a_disp:-10}" "${r_b_sleep:-15}" "${r_a_sleep:-15}" \
+                   "${r_b_disk:-10}" "${r_a_disk:-10}" "${r_b_lpm:-0}" "${r_a_lpm:-0}"
+    else
+        do_restore 0 10 10 15 15 10 10 0 0
+    fi
+}
+
+IS_ACTIVE_SESSION=0
+CLEANED_UP=0
+cleanup() {
+    if (( CLEANED_UP == 1 )); then return; fi
+    CLEANED_UP=1
+
+    if [[ -n "$SENTINEL_PID" ]] && kill -0 "$SENTINEL_PID" 2>/dev/null; then
+        kill -TERM "$SENTINEL_PID" 2>/dev/null || true
+        wait "$SENTINEL_PID" 2>/dev/null || true
+    fi
+
+    if [[ -n "$CAFFEINATE_PID" ]] && kill -0 "$CAFFEINATE_PID" 2>/dev/null; then
+        kill "$CAFFEINATE_PID" 2>/dev/null || true
+    fi
+
+    if (( IS_ACTIVE_SESSION == 1 )) && [[ -n "${ORIG_DISABLESLEEP:-}" ]]; then
+        do_restore "$ORIG_DISABLESLEEP" "$ORIG_BAT_DISPLAYSLEEP" "$ORIG_AC_DISPLAYSLEEP" \
+                   "$ORIG_BAT_SLEEP" "$ORIG_AC_SLEEP" "$ORIG_BAT_DISKSLEEP" "$ORIG_AC_DISKSLEEP" \
+                   "$ORIG_BAT_LPM" "$ORIG_AC_LPM"
+    fi
+}
+
+on_interrupt() {
+    echo ""
+    cleanup
+    exit 0
+}
+
+trap on_interrupt INT
+trap cleanup EXIT TERM HUP
+
+# ------------------------------------------------------------------------------
+# Argument Parsing
+# ------------------------------------------------------------------------------
+while (( $# > 0 )); do
+    case "$1" in
+        max|--max)
+            MODE="max"
+            shift
+            ;;
+        --status)
+            read_current_state
+            echo "=== erwache Power Status ==="
+            echo "SleepDisabled:  $ORIG_DISABLESLEEP"
+            echo "Display Sleep:  Battery: ${ORIG_BAT_DISPLAYSLEEP}m | AC: ${ORIG_AC_DISPLAYSLEEP}m"
+            echo "System Sleep:   Battery: ${ORIG_BAT_SLEEP}m | AC: ${ORIG_AC_SLEEP}m"
+            echo "Disk Sleep:     Battery: ${ORIG_BAT_DISKSLEEP}m | AC: ${ORIG_AC_DISKSLEEP}m"
+            echo "Low Power Mode: Battery: $ORIG_BAT_LPM | AC: $ORIG_AC_LPM"
+            if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+                echo "Active Session: YES (PID: $(cat "$PID_FILE"))"
+            else
+                echo "Active Session: NO (Idle)"
+            fi
+            exit 0
+            ;;
+        --restore)
+            restore_saved
+            exit 0
+            ;;
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        -*)
+            echo "Unknown option: $1" >&2
+            show_help >&2
+            exit 1
+            ;;
+        *)
+            DURATION="$(parse_duration "$1")"
+            shift
+            ;;
+    esac
+done
+
+mkdir -p "$STATE_DIR"
+
+# Clean leftover state from a previous crash, or abort if a session is live
+if [[ -f "$STATE_FILE" ]]; then
+    if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+        echo "Error: An erwache session is already running (PID: $(cat "$PID_FILE"))." >&2
+        exit 1
+    fi
+    restore_saved >/dev/null 2>&1 || true
+fi
+
+# Capture baseline power state before modifying pmset
+read_current_state
+
+cat > "$STATE_FILE" << EOF
+{
+  "pid": $$,
+  "mode": "$MODE",
+  "disablesleep": $ORIG_DISABLESLEEP,
+  "bat_displaysleep": $ORIG_BAT_DISPLAYSLEEP,
+  "ac_displaysleep": $ORIG_AC_DISPLAYSLEEP,
+  "bat_sleep": $ORIG_BAT_SLEEP,
+  "ac_sleep": $ORIG_AC_SLEEP,
+  "bat_disksleep": $ORIG_BAT_DISKSLEEP,
+  "ac_disksleep": $ORIG_AC_DISKSLEEP,
+  "bat_lpm": $ORIG_BAT_LPM,
+  "ac_lpm": $ORIG_AC_LPM
+}
+EOF
+echo "$$" > "$PID_FILE"
+
+IS_ACTIVE_SESSION=1
+
+# ------------------------------------------------------------------------------
+# Start Smart Lid Dimming Sentinel
+# ------------------------------------------------------------------------------
+if [[ -x "$SENTINEL_BIN" ]]; then
+    pkill -x erwache-lid-sentinel 2>/dev/null || true
+    "$SENTINEL_BIN" &
+    SENTINEL_PID=$!
+fi
+
+# ------------------------------------------------------------------------------
+# Apply Power Profile
+# ------------------------------------------------------------------------------
+if [[ "$MODE" == "max" ]]; then
+    sudo /usr/bin/pmset -a disablesleep 1 sleep 0 displaysleep 0 disksleep 0 lowpowermode 0
+    /usr/bin/caffeinate -disu &
+    CAFFEINATE_PID=$!
+    if (( DURATION > 0 )); then
+        echo "erwache: max active for $(format_duration "$DURATION") (Ctrl+C to exit)"
+    else
+        echo "erwache: max active (Ctrl+C to exit)"
+    fi
+else
+    sudo /usr/bin/pmset -a disablesleep 1 sleep 0 displaysleep 0
+    /usr/bin/caffeinate -disu &
+    CAFFEINATE_PID=$!
+    if (( DURATION > 0 )); then
+        echo "erwache: active for $(format_duration "$DURATION") (Ctrl+C to exit)"
+    else
+        echo "erwache: active (Ctrl+C to exit)"
+    fi
+fi
+
+if (( DURATION > 0 )); then
+    sleep "$DURATION" &
+    wait $!
+else
+    while true; do
+        sleep 86400 &
+        wait $!
+    done
+fi
