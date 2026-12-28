@@ -45,6 +45,8 @@ LID_OPEN_DEG=45              # Angle where dimming begins
 LID_CLOSED_DEG=5             # Angle where display & keyboard pin to 0.0
 LID_GLIDE_RATE=0.12          # 100 Hz analog interpolation factor
 QOS_PINNING=1                # 1 = pin background daemons to E-cores (taskpolicy -b)
+ON_LID_CLOSE_CMD=""          # Optional shell command run once on open -> closed transition
+ON_LID_OPEN_CMD=""           # Optional shell command run once on closed -> open transition
 
 # Substrings matching processes that MUST NEVER be throttled
 ALLOWLIST=(
@@ -127,6 +129,10 @@ LID_GLIDE_RATE=0.12        # Analog glide factor (0.01 - 1.0)
 
 # Non-destructive background QoS pinning (Darwin taskpolicy -b / -B)
 QOS_PINNING=1              # 1 = pin THROTTLE_DENYLIST processes to E-cores
+
+# Optional lid-transition hooks (run once on edge transitions, not every poll)
+ON_LID_CLOSE_CMD=""        # e.g. "/path/to/on-lid-close.sh"
+ON_LID_OPEN_CMD=""         # e.g. "/path/to/on-lid-open.sh"
 
 # Never throttle processes whose name/command contains any of these substrings
 ALLOWLIST=(
@@ -722,11 +728,28 @@ else
     echo "erwache: $MODE active (Ctrl+C to exit)"
 fi
 
+run_lid_hook() {
+    local hook_cmd="$1"
+    [[ -n "$hook_cmd" ]] || return 0
+    bash -c "$hook_cmd" >/dev/null 2>&1 || true
+}
+
 # ------------------------------------------------------------------------------
 # Adaptive Governor Loop
 # ------------------------------------------------------------------------------
 START_EPOCH="$(date +%s)"
+PREV_LID_CLOSED="$(get_clamshell_closed)"
 while true; do
+    CUR_LID_CLOSED="$(get_clamshell_closed)"
+    if (( CUR_LID_CLOSED != PREV_LID_CLOSED )); then
+        if (( CUR_LID_CLOSED == 1 )); then
+            run_lid_hook "$ON_LID_CLOSE_CMD"
+        else
+            run_lid_hook "$ON_LID_OPEN_CMD"
+        fi
+        PREV_LID_CLOSED="$CUR_LID_CLOSED"
+    fi
+
     if [[ "$MODE" == "max" ]]; then
         pin_background_daemons 1
     elif [[ "$MODE" == "smart" || "$MODE" == "smart-bat" || "$MODE" == "compute" || "$MODE" == "eco" ]]; then
@@ -734,7 +757,7 @@ while true; do
     fi
 
     if [[ "$MODE" == "smart" || "$MODE" == "smart-bat" ]]; then
-        NEXT_LPM="$(compute_target_lpm "$MODE" "$(get_idle_seconds)" "$(get_clamshell_closed)" "$(get_power_source)" "$(get_cpu_busy_pct)")"
+        NEXT_LPM="$(compute_target_lpm "$MODE" "$(get_idle_seconds)" "$CUR_LID_CLOSED" "$(get_power_source)" "$(get_cpu_busy_pct)")"
         if [[ -n "$NEXT_LPM" && "$NEXT_LPM" != "$CURRENT_LPM" ]]; then
             sudo /usr/bin/pmset -a lowpowermode "$NEXT_LPM" >/dev/null 2>&1 || true
             CURRENT_LPM="$NEXT_LPM"

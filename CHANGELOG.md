@@ -2,6 +2,11 @@
 
 All notable changes to **erwache** are documented in this file.
 
+## [2.1.0] - 2026-12-28
+
+### Added
+- **Lid-Transition Hooks:** Added optional `ON_LID_CLOSE_CMD` and `ON_LID_OPEN_CMD` config hooks that fire once on clamshell edge transitions (`open → closed` / `closed → open`).
+
 ## [2.0.0] - 2026-12-27
 
 ### Added

@@ -86,6 +86,8 @@ Run `erwache --init-config` to generate `~/.config/erwache/config.env` (see [exa
 | `LID_CLOSED_DEG` | `5` | Hinge angle where display & keyboard backlight pin to `0.0` |
 | `LID_GLIDE_RATE` | `0.12` | 100 Hz analog interpolation factor (`0.01`–`1.0`) |
 | `QOS_PINNING` | `1` | Enable/disable `taskpolicy -b` E-core pinning (`1`/`0`) |
+| `ON_LID_CLOSE_CMD` | `""` | Optional shell command run once when the lid transitions open → closed |
+| `ON_LID_OPEN_CMD` | `""` | Optional shell command run once when the lid transitions closed → open |
 | `ALLOWLIST` | *(generic array)* | Process substrings never throttled (takes precedence over `THROTTLE_DENYLIST`) |
 | `THROTTLE_DENYLIST` | *(generic array)* | Background daemon substrings eligible for E-core pinning |
 
