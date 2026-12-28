@@ -115,3 +115,7 @@ While the lid is open (`≥ LID_OPEN_DEG`), `erwache-lid-sentinel` stays passive
 - **macOS** (Apple Silicon MacBook with Lid Angle Sensor for hardware dimming; falls back to `AppleClamshellState` if unavailable)
 - **Xcode Command Line Tools** (`swiftc`) to compile `erwache-lid-sentinel`
 - **`sudo` access** for `pmset` and `taskpolicy` changes
+
+## Credits
+
+- README demo animation renders ["MacBook Pro M3 16-inch 2024"](https://sketchfab.com/3d-models/macbook-pro-m3-16-inch-2024-8e34fc2b303144f78490007d91ff57c4) by **jackbaeten** ([CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/)), rigged with hinge pivot via [`william-laverty/rigged-macbook-3d`](https://github.com/william-laverty/rigged-macbook-3d).
