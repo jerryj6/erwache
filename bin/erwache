@@ -1,69 +1,219 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# erwache - Lightweight macOS keep-awake, anti-sleep & lid dimming sentinel
+# erwache - Adaptive macOS keep-awake governor, E-core QoS manager & lid sentinel
 # ==============================================================================
-# Modes:
-#   - Normal mode: 'erwache'
-#     Anti-sleep (closed-lid wake), display awake, zero idle sleep.
-#   - Max mode: 'erwache max' (or 'erwache --max')
-#     Maximum performance: anti-sleep, zero display/system/disk sleep,
-#     low power mode disabled for full CPU/GPU throughput.
+# Profiles:
+#   smart (default)  Adaptive idle/lid governor. Full performance when active;
+#                    enables Low Power Mode when idle >= IDLE_THRESHOLD or lid
+#                    closed; pins background daemons to E-cores via taskpolicy.
+#   smart-bat        Same as smart, plus Low Power Mode on battery for light
+#                    workloads while bypassing it above CPU_BOOST_THRESHOLD.
+#   compute          Pins background daemons to E-cores for thermal headroom
+#                    while locking lowpowermode=0 and disksleep=0.
+#   eco              Always-on Low Power Mode + E-core pinning for quiet/cool
+#                    long-running sessions.
+#   normal           Classic keep-awake (no governor, no QoS pinning).
+#   max              Classic max performance (lowpowermode=0, disksleep=0).
 #
-# Smart Lid Dimming Sentinel:
-#   Reads the hardware Lid Angle Sensor (LAS) and clamshell state.
-#   When closing past 45 deg, smoothly dims display & keyboard backlight to 0.0
-#   at <= 5 deg without disconnecting the display or GPU. When reopening,
-#   smoothly restores brightness to your previous baseline.
-#
-# Press Ctrl+C at any time to quit and restore all previous power settings.
+# Configuration:
+#   Run 'erwache --init-config' to generate ~/.config/erwache/config.env.
+#   Customize ALLOWLIST, THROTTLE_DENYLIST, idle threshold, hinge angles, etc.
 # ==============================================================================
 set -euo pipefail
 
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/erwache"
+CONFIG_FILE="${ERWACHE_CONFIG:-$CONFIG_DIR/config.env}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/erwache"
 STATE_FILE="$STATE_DIR/state.json"
 PID_FILE="$STATE_DIR/erwache.pid"
+PINNED_FILE="$STATE_DIR/pinned.pids"
 SENTINEL_BIN="${ERWACHE_SENTINEL_BIN:-$HOME/.local/bin/erwache-lid-sentinel}"
+
+# ------------------------------------------------------------------------------
+# Default Configuration (overridden by config.env if present)
+# ------------------------------------------------------------------------------
+DEFAULT_MODE="smart"
+IDLE_THRESHOLD=300           # Seconds of user idle before entering idle LPM
+GOVERNOR_INTERVAL=15         # Polling interval in seconds
+CPU_BOOST_THRESHOLD=65       # Total CPU% busy where smart-bat restores full clock
+LID_SENTINEL=1               # 1 = enable hardware Lid Angle Sensor dimming
+LID_OPEN_DEG=45              # Angle where dimming begins
+LID_CLOSED_DEG=5             # Angle where display & keyboard pin to 0.0
+LID_GLIDE_RATE=0.12          # 100 Hz analog interpolation factor
+QOS_PINNING=1                # 1 = pin background daemons to E-cores (taskpolicy -b)
+
+# Substrings matching processes that MUST NEVER be throttled
+ALLOWLIST=(
+    "WindowServer"
+    "kernel_task"
+    "launchd"
+    "coreaudiod"
+    "sshd"
+    "mDNSResponder"
+    "Terminal"
+    "iTerm"
+    "Ghostty"
+    "Alacritty"
+    "Warp"
+    "tmux"
+    "screen"
+    "erwache"
+)
+
+# Substrings matching background macOS daemons eligible for E-core pinning
+THROTTLE_DENYLIST=(
+    "AddressBookSourceSync"
+    "spotlightknowledged"
+    "corespotlightd"
+    "mediaanalysisd"
+    "photoanalysisd"
+    "photolibraryd"
+    "contactsd"
+    "duetexpertd"
+    "siriactionsd"
+    "suggestd"
+    "postersyncd"
+    "ReportMemoryException"
+    "tailspind"
+    "calaccessd"
+    "routined"
+    "peopled"
+    "biomesyncd"
+    "cloudphotod"
+    "triald"
+    "proactived"
+    "textunderstandingd"
+    "IMDPersistenceAgent"
+    "backupd"
+    "appstoreagent"
+    "SoftwareUpdateNotificationManager"
+)
+
+# ------------------------------------------------------------------------------
+# Load User Config
+# ------------------------------------------------------------------------------
+load_config() {
+    if [[ -f "$CONFIG_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$CONFIG_FILE"
+    fi
+}
+
+write_default_config() {
+    mkdir -p "$(dirname "$CONFIG_FILE")"
+    if [[ -f "$CONFIG_FILE" ]]; then
+        echo "erwache: config already exists at $CONFIG_FILE"
+        return 0
+    fi
+    cat > "$CONFIG_FILE" << 'EOF'
+# erwache user configuration
+# Edit any value below to tune power governor behavior, hinge dimming,
+# and background E-core QoS pinning.
+
+DEFAULT_MODE="smart"
+IDLE_THRESHOLD=300         # Seconds before smart modes engage idle Low Power Mode
+GOVERNOR_INTERVAL=15       # Seconds between adaptive checks
+CPU_BOOST_THRESHOLD=65     # Total CPU% busy where smart-bat drops Low Power Mode
+
+# Hardware Lid Angle Sensor dimming (Apple Silicon)
+LID_SENTINEL=1             # 1 = enabled, 0 = disabled
+LID_OPEN_DEG=45            # Dimming start angle (degrees)
+LID_CLOSED_DEG=5           # True-zero cutoff angle (degrees)
+LID_GLIDE_RATE=0.12        # Analog glide factor (0.01 - 1.0)
+
+# Non-destructive background QoS pinning (Darwin taskpolicy -b / -B)
+QOS_PINNING=1              # 1 = pin THROTTLE_DENYLIST processes to E-cores
+
+# Never throttle processes whose name/command contains any of these substrings
+ALLOWLIST=(
+    "WindowServer"
+    "kernel_task"
+    "launchd"
+    "coreaudiod"
+    "sshd"
+    "mDNSResponder"
+    "Terminal"
+    "iTerm"
+    "Ghostty"
+    "Alacritty"
+    "Warp"
+    "tmux"
+    "screen"
+    "erwache"
+)
+
+# Background daemons eligible for E-core pinning (never SIGSTOP-frozen)
+THROTTLE_DENYLIST=(
+    "AddressBookSourceSync"
+    "spotlightknowledged"
+    "corespotlightd"
+    "mediaanalysisd"
+    "photoanalysisd"
+    "photolibraryd"
+    "contactsd"
+    "duetexpertd"
+    "siriactionsd"
+    "suggestd"
+    "postersyncd"
+    "ReportMemoryException"
+    "tailspind"
+    "calaccessd"
+    "routined"
+    "peopled"
+    "biomesyncd"
+    "cloudphotod"
+    "triald"
+    "proactived"
+    "textunderstandingd"
+    "IMDPersistenceAgent"
+    "backupd"
+    "appstoreagent"
+    "SoftwareUpdateNotificationManager"
+)
+EOF
+    echo "erwache: wrote starter config to $CONFIG_FILE"
+}
 
 show_help() {
     cat << EOF
-erwache - macOS keep-awake, anti-sleep & lid dimming sentinel
+erwache - adaptive macOS keep-awake governor, E-core QoS manager & lid sentinel
 
 USAGE:
-  erwache [max] [DURATION]
+  erwache [PROFILE] [DURATION]
   erwache --status
+  erwache --dry-run [PROFILE]
+  erwache --init-config
   erwache --restore
 
-MODES:
-  erwache            Normal mode: keeps screen and Mac awake (clamshell / lid closed)
-  erwache max        Max mode: anti-sleep + zero disk sleep + low power mode OFF
-
-SMART LID SENSING:
-  Reads your MacBook's Lid Angle Sensor (LAS) and clamshell state.
-  When closing past 45 deg, smoothly fades display & keyboard backlight to 0.0
-  at 5 deg. When reopening, smoothly restores brightness to your previous level.
+PROFILES:
+  smart              Adaptive (default): full clock when active; LPM when idle or lid closed; E-core bg QoS
+  smart-bat          Like smart, plus LPM on battery for light workloads (bypasses above CPU_BOOST_THRESHOLD)
+  compute            E-core bg QoS for thermal headroom, lowpowermode OFF, zero disk sleep
+  eco                Always-on Low Power Mode + E-core bg QoS for cool/quiet runtime
+  normal             Classic keep-awake (no governor, no QoS pinning)
+  max                Classic max performance (lowpowermode OFF, zero disk sleep)
 
 OPTIONS:
   DURATION           Optional time limit (e.g. 30m, 2h, 45s, 60). Defaults to indefinite.
-  --status           Show current pmset power state and active session info
-  --restore          Emergency reset: restores saved or safe default power settings
+  --config PATH      Use a custom config.env file (default: ~/.config/erwache/config.env)
+  --init-config      Generate a documented starter config at ~/.config/erwache/config.env
+  --dry-run          Preview power policy and matched E-core PIDs without changing anything
+  --status           Show current pmset state, power source, lid/idle state, and active session
+  --restore          Emergency reset: restores saved pmset state and unpins tracked PIDs
   -h, --help         Show this help menu
 
 EXAMPLES:
-  erwache            # Normal keep-awake until Ctrl+C
-  erwache max        # Maximum performance keep-awake until Ctrl+C
-  erwache 45m        # Normal mode for 45 minutes
-  erwache max 2h     # Max mode for 2 hours
+  erwache                    # Adaptive smart mode until Ctrl+C
+  erwache smart-bat 4h       # Battery-optimized adaptive mode for 4 hours
+  erwache compute            # Full foreground throughput, background pinned to E-cores
+  erwache max 2h             # Unthrottled max performance for 2 hours
+  erwache --dry-run smart    # Inspect what smart mode would target right now
 EOF
 }
 
 # ------------------------------------------------------------------------------
-# Helpers & State
+# Helpers: Duration, Sensors, Power State
 # ------------------------------------------------------------------------------
-MODE="normal"
-DURATION=0
-CAFFEINATE_PID=""
-SENTINEL_PID=""
-
 parse_duration() {
     local input="$1"
     if [[ "$input" =~ ^[0-9]+$ ]]; then
@@ -94,6 +244,46 @@ format_duration() {
     echo "$out"
 }
 
+get_idle_seconds() {
+    local ns
+    ns="$(/usr/sbin/ioreg -c IOHIDSystem 2>/dev/null | awk '/HIDIdleTime/ {print $NF; exit}')"
+    if [[ -n "${ns:-}" ]] && [[ "$ns" =~ ^[0-9]+$ ]]; then
+        echo $((ns / 1000000000))
+    else
+        echo 0
+    fi
+}
+
+get_clamshell_closed() {
+    if /usr/sbin/ioreg -r -k AppleClamshellState -d 1 2>/dev/null | grep -qi '"AppleClamshellState" = Yes'; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+
+get_power_source() {
+    if /usr/bin/pmset -g batt 2>/dev/null | grep -q "AC Power"; then
+        echo "ac"
+    else
+        echo "battery"
+    fi
+}
+
+get_cpu_busy_pct() {
+    local cores idle
+    cores="$(/usr/sbin/sysctl -n hw.logicalcpu 2>/dev/null || echo 1)"
+    idle="$(/usr/bin/top -l 1 -n 0 2>/dev/null | awk '/CPU usage:/ {gsub("%","",$7); printf "%.0f", $7; exit}')"
+    if [[ -n "${idle:-}" ]] && [[ "$idle" =~ ^[0-9]+$ ]]; then
+        local busy=$((100 - idle))
+        (( busy < 0 )) && busy=0
+        echo "$busy"
+    else
+        # Fallback from 1-min load average
+        /usr/sbin/sysctl -n vm.loadavg 2>/dev/null | awk -v c="$cores" '{p=($2/c)*100; if(p>100)p=100; printf "%.0f", p}'
+    fi
+}
+
 read_current_state() {
     local pmset_custom pmset_g bat_section ac_section
     pmset_custom="$(/usr/bin/pmset -g custom 2>/dev/null || true)"
@@ -114,7 +304,6 @@ read_current_state() {
     ORIG_AC_DISKSLEEP="$(echo "$ac_section" | awk '/disksleep/ {print $2}')"
     ORIG_AC_LPM="$(echo "$ac_section" | awk '/lowpowermode/ {print $2}')"
 
-    # Safe defaults fallback
     ORIG_BAT_DISPLAYSLEEP="${ORIG_BAT_DISPLAYSLEEP:-10}"
     ORIG_AC_DISPLAYSLEEP="${ORIG_AC_DISPLAYSLEEP:-10}"
     ORIG_BAT_SLEEP="${ORIG_BAT_SLEEP:-15}"
@@ -125,6 +314,77 @@ read_current_state() {
     ORIG_AC_LPM="${ORIG_AC_LPM:-0}"
 }
 
+# ------------------------------------------------------------------------------
+# Non-Destructive E-Core QoS Pinning (taskpolicy -b / -B)
+# ------------------------------------------------------------------------------
+is_allowlisted() {
+    local name="$1"
+    local pat
+    for pat in "${ALLOWLIST[@]+"${ALLOWLIST[@]}"}"; do
+        [[ -z "$pat" ]] && continue
+        if [[ "$name" == *"$pat"* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+matches_denylist() {
+    local name="$1"
+    local pat
+    for pat in "${THROTTLE_DENYLIST[@]+"${THROTTLE_DENYLIST[@]}"}"; do
+        [[ -z "$pat" ]] && continue
+        if [[ "$name" == *"$pat"* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_denylisted_pids() {
+    local pid comm
+    while read -r pid comm; do
+        [[ -z "${pid:-}" || -z "${comm:-}" ]] && continue
+        if matches_denylist "$comm" && ! is_allowlisted "$comm"; then
+            echo "$pid $comm"
+        fi
+    done < <(ps -Ao pid=,comm= 2>/dev/null || true)
+}
+
+pin_background_daemons() {
+    (( QOS_PINNING == 1 )) || return 0
+    command -v /usr/sbin/taskpolicy >/dev/null 2>&1 || return 0
+    touch "$PINNED_FILE"
+
+    local line pid comm
+    while IFS= read -r line; do
+        pid="${line%% *}"
+        [[ -z "$pid" ]] && continue
+        if grep -qx "$pid" "$PINNED_FILE" 2>/dev/null; then
+            continue
+        fi
+        # Pin to Efficiency cores using Darwin background QoS (non-destructive)
+        if sudo /usr/sbin/taskpolicy -b -p "$pid" >/dev/null 2>&1; then
+            echo "$pid" >> "$PINNED_FILE"
+        fi
+    done < <(find_denylisted_pids)
+}
+
+unpin_tracked_pids() {
+    [[ -f "$PINNED_FILE" ]] || return 0
+    local pid
+    while IFS= read -r pid; do
+        [[ -z "$pid" ]] && continue
+        if kill -0 "$pid" 2>/dev/null; then
+            sudo /usr/sbin/taskpolicy -B -p "$pid" >/dev/null 2>&1 || true
+        fi
+    done < "$PINNED_FILE"
+    rm -f "$PINNED_FILE"
+}
+
+# ------------------------------------------------------------------------------
+# State Snapshot & Restore
+# ------------------------------------------------------------------------------
 do_restore() {
     local r_ds="${1:-0}"
     local r_b_disp="${2:-10}"
@@ -135,6 +395,8 @@ do_restore() {
     local r_a_disk="${7:-10}"
     local r_b_lpm="${8:-0}"
     local r_a_lpm="${9:-0}"
+
+    unpin_tracked_pids
 
     sudo /usr/bin/pmset -a disablesleep "$r_ds" 2>/dev/null || true
     sudo /usr/bin/pmset \
@@ -165,8 +427,160 @@ restore_saved() {
     fi
 }
 
+compute_target_lpm() {
+    local mode="$1" idle_s="$2" lid_closed="$3" pwr="$4" cpu_pct="$5"
+    case "$mode" in
+        eco)
+            echo 1
+            ;;
+        max|compute)
+            echo 0
+            ;;
+        smart)
+            if (( lid_closed == 1 || idle_s >= IDLE_THRESHOLD )); then
+                echo 1
+            else
+                echo 0
+            fi
+            ;;
+        smart-bat)
+            if (( lid_closed == 1 || idle_s >= IDLE_THRESHOLD )); then
+                echo 1
+            elif [[ "$pwr" == "battery" ]] && (( cpu_pct < CPU_BOOST_THRESHOLD )); then
+                echo 1
+            else
+                echo 0
+            fi
+            ;;
+        *)
+            echo ""
+            ;;
+    esac
+}
+
+# ------------------------------------------------------------------------------
+# Argument Parsing (two-pass so --config applies before defaults)
+# ------------------------------------------------------------------------------
+ARGS=("$@")
+for (( i=0; i<${#ARGS[@]}; i++ )); do
+    if [[ "${ARGS[$i]}" == "--config" ]] && (( i + 1 < ${#ARGS[@]} )); then
+        CONFIG_FILE="${ARGS[$((i+1))]}"
+    fi
+done
+
+load_config
+
+MODE="$DEFAULT_MODE"
+DURATION=0
+DRY_RUN=0
+DO_STATUS=0
+DO_RESTORE=0
+DO_INIT_CONFIG=0
+
+i=0
+while (( i < ${#ARGS[@]} )); do
+    arg="${ARGS[$i]}"
+    case "$arg" in
+        --config)
+            i=$((i + 2))
+            continue
+            ;;
+        smart|--smart)           MODE="smart" ;;
+        smart-bat|--smart-bat)   MODE="smart-bat" ;;
+        compute|--compute)       MODE="compute" ;;
+        eco|--eco)               MODE="eco" ;;
+        normal|--normal)         MODE="normal" ;;
+        max|--max)               MODE="max" ;;
+        --dry-run)               DRY_RUN=1 ;;
+        --status)                DO_STATUS=1 ;;
+        --restore)               DO_RESTORE=1 ;;
+        --init-config)           DO_INIT_CONFIG=1 ;;
+        -h|--help)               show_help; exit 0 ;;
+        -*)
+            echo "Unknown option: $arg" >&2
+            show_help >&2
+            exit 1
+            ;;
+        *)
+            DURATION="$(parse_duration "$arg")"
+            ;;
+    esac
+    i=$((i + 1))
+done
+
+if (( DO_INIT_CONFIG == 1 )); then
+    write_default_config
+    exit 0
+fi
+
+if (( DO_RESTORE == 1 )); then
+    restore_saved
+    exit 0
+fi
+
+if (( DO_STATUS == 1 )); then
+    read_current_state
+    IDLE_S="$(get_idle_seconds)"
+    LID_C="$(get_clamshell_closed)"
+    PWR="$(get_power_source)"
+    CPU_P="$(get_cpu_busy_pct)"
+    PINNED_CNT=0
+    if [[ -f "$PINNED_FILE" ]]; then
+        PINNED_CNT="$(wc -l < "$PINNED_FILE" | tr -d ' ')"
+    fi
+    echo "=== erwache Power Status ==="
+    echo "Power Source:   $PWR | Lid Closed: $([[ $LID_C -eq 1 ]] && echo yes || echo no) | Idle: ${IDLE_S}s | CPU Busy: ${CPU_P}%"
+    echo "SleepDisabled:  $ORIG_DISABLESLEEP"
+    echo "Display Sleep:  Battery: ${ORIG_BAT_DISPLAYSLEEP}m | AC: ${ORIG_AC_DISPLAYSLEEP}m"
+    echo "System Sleep:   Battery: ${ORIG_BAT_SLEEP}m | AC: ${ORIG_AC_SLEEP}m"
+    echo "Disk Sleep:     Battery: ${ORIG_BAT_DISKSLEEP}m | AC: ${ORIG_AC_DISKSLEEP}m"
+    echo "Low Power Mode: Battery: $ORIG_BAT_LPM | AC: $ORIG_AC_LPM"
+    echo "E-Core Pinned:  $PINNED_CNT PIDs"
+    if [[ -f "$CONFIG_FILE" ]]; then
+        echo "Config File:    $CONFIG_FILE"
+    else
+        echo "Config File:    (built-in defaults; run --init-config to customize)"
+    fi
+    if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+        ACTIVE_MODE="$(grep -o '"mode": *"[^"]*"' "$STATE_FILE" 2>/dev/null | sed 's/.*"\([^"]*\)"/\1/' || echo "unknown")"
+        echo "Active Session: YES (PID: $(cat "$PID_FILE"), profile: $ACTIVE_MODE)"
+    else
+        echo "Active Session: NO (Idle)"
+    fi
+    exit 0
+fi
+
+if (( DRY_RUN == 1 )); then
+    IDLE_S="$(get_idle_seconds)"
+    LID_C="$(get_clamshell_closed)"
+    PWR="$(get_power_source)"
+    CPU_P="$(get_cpu_busy_pct)"
+    TARGET_LPM="$(compute_target_lpm "$MODE" "$IDLE_S" "$LID_C" "$PWR" "$CPU_P")"
+    echo "=== erwache Dry Run ($MODE) ==="
+    echo "State:       power=$PWR lid_closed=$LID_C idle=${IDLE_S}s cpu_busy=${CPU_P}%"
+    echo "Target LPM:  ${TARGET_LPM:-unchanged}"
+    echo "Lid Dimming: $([[ $LID_SENTINEL -eq 1 ]] && echo "on (${LID_OPEN_DEG}° -> ${LID_CLOSED_DEG}°, rate ${LID_GLIDE_RATE})" || echo "off")"
+    echo "QoS Pinning: $([[ $QOS_PINNING -eq 1 ]] && echo "on (taskpolicy -b)" || echo "off")"
+    if [[ "$MODE" != "normal" && "$MODE" != "max" && "$QOS_PINNING" -eq 1 ]]; then
+        echo "Matched background PIDs:"
+        MATCHES="$(find_denylisted_pids || true)"
+        if [[ -n "$MATCHES" ]]; then
+            echo "$MATCHES" | sed 's/^/  /'
+        else
+            echo "  (none currently running)"
+        fi
+    fi
+    exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# Live Session Lifecycle & Cleanup Trap
+# ------------------------------------------------------------------------------
+CAFFEINATE_PID=""
+SENTINEL_PID=""
 IS_ACTIVE_SESSION=0
 CLEANED_UP=0
+
 cleanup() {
     if (( CLEANED_UP == 1 )); then return; fi
     CLEANED_UP=1
@@ -196,50 +610,6 @@ on_interrupt() {
 trap on_interrupt INT
 trap cleanup EXIT TERM HUP
 
-# ------------------------------------------------------------------------------
-# Argument Parsing
-# ------------------------------------------------------------------------------
-while (( $# > 0 )); do
-    case "$1" in
-        max|--max)
-            MODE="max"
-            shift
-            ;;
-        --status)
-            read_current_state
-            echo "=== erwache Power Status ==="
-            echo "SleepDisabled:  $ORIG_DISABLESLEEP"
-            echo "Display Sleep:  Battery: ${ORIG_BAT_DISPLAYSLEEP}m | AC: ${ORIG_AC_DISPLAYSLEEP}m"
-            echo "System Sleep:   Battery: ${ORIG_BAT_SLEEP}m | AC: ${ORIG_AC_SLEEP}m"
-            echo "Disk Sleep:     Battery: ${ORIG_BAT_DISKSLEEP}m | AC: ${ORIG_AC_DISKSLEEP}m"
-            echo "Low Power Mode: Battery: $ORIG_BAT_LPM | AC: $ORIG_AC_LPM"
-            if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-                echo "Active Session: YES (PID: $(cat "$PID_FILE"))"
-            else
-                echo "Active Session: NO (Idle)"
-            fi
-            exit 0
-            ;;
-        --restore)
-            restore_saved
-            exit 0
-            ;;
-        -h|--help)
-            show_help
-            exit 0
-            ;;
-        -*)
-            echo "Unknown option: $1" >&2
-            show_help >&2
-            exit 1
-            ;;
-        *)
-            DURATION="$(parse_duration "$1")"
-            shift
-            ;;
-    esac
-done
-
 mkdir -p "$STATE_DIR"
 
 # Clean leftover state from a previous crash, or abort if a session is live
@@ -251,7 +621,6 @@ if [[ -f "$STATE_FILE" ]]; then
     restore_saved >/dev/null 2>&1 || true
 fi
 
-# Capture baseline power state before modifying pmset
 read_current_state
 
 cat > "$STATE_FILE" << EOF
@@ -270,47 +639,80 @@ cat > "$STATE_FILE" << EOF
 }
 EOF
 echo "$$" > "$PID_FILE"
+rm -f "$PINNED_FILE"
 
 IS_ACTIVE_SESSION=1
 
 # ------------------------------------------------------------------------------
-# Start Smart Lid Dimming Sentinel
+# Start Hardware Lid Dimming Sentinel
 # ------------------------------------------------------------------------------
-if [[ -x "$SENTINEL_BIN" ]]; then
+if (( LID_SENTINEL == 1 )) && [[ -x "$SENTINEL_BIN" ]]; then
     pkill -x erwache-lid-sentinel 2>/dev/null || true
-    "$SENTINEL_BIN" &
+    "$SENTINEL_BIN" --open-deg "$LID_OPEN_DEG" --closed-deg "$LID_CLOSED_DEG" --rate "$LID_GLIDE_RATE" &
     SENTINEL_PID=$!
 fi
 
 # ------------------------------------------------------------------------------
-# Apply Power Profile
+# Apply Initial Power Profile
 # ------------------------------------------------------------------------------
-if [[ "$MODE" == "max" ]]; then
-    sudo /usr/bin/pmset -a disablesleep 1 sleep 0 displaysleep 0 disksleep 0 lowpowermode 0
-    /usr/bin/caffeinate -disu &
-    CAFFEINATE_PID=$!
-    if (( DURATION > 0 )); then
-        echo "erwache: max active for $(format_duration "$DURATION") (Ctrl+C to exit)"
-    else
-        echo "erwache: max active (Ctrl+C to exit)"
-    fi
-else
-    sudo /usr/bin/pmset -a disablesleep 1 sleep 0 displaysleep 0
-    /usr/bin/caffeinate -disu &
-    CAFFEINATE_PID=$!
-    if (( DURATION > 0 )); then
-        echo "erwache: active for $(format_duration "$DURATION") (Ctrl+C to exit)"
-    else
-        echo "erwache: active (Ctrl+C to exit)"
-    fi
-fi
+CURRENT_LPM=""
+case "$MODE" in
+    max|compute)
+        sudo /usr/bin/pmset -a disablesleep 1 sleep 0 displaysleep 0 disksleep 0 lowpowermode 0
+        CURRENT_LPM=0
+        ;;
+    eco)
+        sudo /usr/bin/pmset -a disablesleep 1 sleep 0 displaysleep 0 lowpowermode 1
+        CURRENT_LPM=1
+        ;;
+    smart|smart-bat)
+        INIT_LPM="$(compute_target_lpm "$MODE" "$(get_idle_seconds)" "$(get_clamshell_closed)" "$(get_power_source)" "$(get_cpu_busy_pct)")"
+        sudo /usr/bin/pmset -a disablesleep 1 sleep 0 displaysleep 0 lowpowermode "$INIT_LPM"
+        CURRENT_LPM="$INIT_LPM"
+        ;;
+    normal)
+        sudo /usr/bin/pmset -a disablesleep 1 sleep 0 displaysleep 0
+        ;;
+esac
+
+/usr/bin/caffeinate -disu &
+CAFFEINATE_PID=$!
 
 if (( DURATION > 0 )); then
-    sleep "$DURATION" &
-    wait $!
+    echo "erwache: $MODE active for $(format_duration "$DURATION") (Ctrl+C to exit)"
 else
-    while true; do
-        sleep 86400 &
-        wait $!
-    done
+    echo "erwache: $MODE active (Ctrl+C to exit)"
 fi
+
+# ------------------------------------------------------------------------------
+# Adaptive Governor Loop
+# ------------------------------------------------------------------------------
+START_EPOCH="$(date +%s)"
+while true; do
+    if [[ "$MODE" == "smart" || "$MODE" == "smart-bat" || "$MODE" == "compute" || "$MODE" == "eco" ]]; then
+        pin_background_daemons
+    fi
+
+    if [[ "$MODE" == "smart" || "$MODE" == "smart-bat" ]]; then
+        NEXT_LPM="$(compute_target_lpm "$MODE" "$(get_idle_seconds)" "$(get_clamshell_closed)" "$(get_power_source)" "$(get_cpu_busy_pct)")"
+        if [[ -n "$NEXT_LPM" && "$NEXT_LPM" != "$CURRENT_LPM" ]]; then
+            sudo /usr/bin/pmset -a lowpowermode "$NEXT_LPM" >/dev/null 2>&1 || true
+            CURRENT_LPM="$NEXT_LPM"
+        fi
+    fi
+
+    if (( DURATION > 0 )); then
+        NOW_EPOCH="$(date +%s)"
+        REMAINING=$((START_EPOCH + DURATION - NOW_EPOCH))
+        if (( REMAINING <= 0 )); then
+            break
+        fi
+        SLEEP_FOR=$GOVERNOR_INTERVAL
+        (( REMAINING < SLEEP_FOR )) && SLEEP_FOR=$REMAINING
+    else
+        SLEEP_FOR=$GOVERNOR_INTERVAL
+    fi
+
+    sleep "$SLEEP_FOR" &
+    wait $! || true
+done

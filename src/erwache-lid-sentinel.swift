@@ -6,7 +6,10 @@ import IOKit.hid
 // ==============================================================================
 // erwache-lid-sentinel
 // Smoothly dims display & keyboard backlight via Apple Silicon Lid Angle Sensor
-// (45 deg -> 5 deg absolute zero) while keeping the display & GPU connected.
+// to true zero (0.0) without disconnecting the display or GPU.
+//
+// Usage:
+//   erwache-lid-sentinel [--open-deg 45] [--closed-deg 5] [--rate 0.12]
 // ==============================================================================
 
 @_silgen_name("DisplayServicesGetBrightness")
@@ -17,15 +20,45 @@ func DisplayServicesSetBrightness(_ display: CGDirectDisplayID, _ brightness: Fl
 
 let mainDisplay = CGMainDisplayID()
 
-// Physical hinge geometry calibration:
-// - Starts dimming once past 45 deg so normal viewing angles (70-120 deg) stay untouched.
-// - Pins brightness to absolute zero (0.0) at 5 deg right before the gasket touches.
-let thetaOpen: Double = 45.0
-let thetaClosed: Double = 5.0
+// Configurable hinge geometry calibration
+var thetaOpen: Double = 45.0
+var thetaClosed: Double = 5.0
+var glideRate: Float = 0.12
+
+let args = CommandLine.arguments
+var argIdx = 1
+while argIdx < args.count {
+    switch args[argIdx] {
+    case "--open-deg":
+        if argIdx + 1 < args.count, let v = Double(args[argIdx + 1]), v > 0, v <= 180 {
+            thetaOpen = v
+            argIdx += 1
+        }
+    case "--closed-deg":
+        if argIdx + 1 < args.count, let v = Double(args[argIdx + 1]), v >= 0, v < 180 {
+            thetaClosed = v
+            argIdx += 1
+        }
+    case "--rate":
+        if argIdx + 1 < args.count, let v = Float(args[argIdx + 1]), v > 0.01, v <= 1.0 {
+            glideRate = v
+            argIdx += 1
+        }
+    case "-h", "--help":
+        print("Usage: erwache-lid-sentinel [--open-deg N] [--closed-deg N] [--rate F]")
+        exit(0)
+    default:
+        break
+    }
+    argIdx += 1
+}
+
+if thetaOpen <= thetaClosed {
+    thetaOpen = thetaClosed + 1.0
+}
 
 // 100 Hz analog interpolation
 let frameIntervalUs: useconds_t = 10_000
-let glideRate: Float = 0.12
 
 // CoreBrightness client for DisplayBrightnessFactor & keyboard backlight
 var bscClient: AnyObject? = nil

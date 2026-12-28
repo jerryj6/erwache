@@ -15,6 +15,14 @@ jobs:
         run: |
           bash -n bin/erwache
           bash -n install.sh
+          bash -n examples/config.env
+
+      - name: Smoke test CLI flags
+        run: |
+          chmod +x bin/erwache
+          ./bin/erwache --help > /dev/null
+          ./bin/erwache --dry-run smart
+          ./bin/erwache --dry-run compute
 
       - name: Build erwache-lid-sentinel
         run: |
@@ -25,3 +33,4 @@ jobs:
             -framework DisplayServices \
             src/erwache-lid-sentinel.swift \
             -o erwache-lid-sentinel
+          ./erwache-lid-sentinel --help
