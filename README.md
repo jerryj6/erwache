@@ -21,7 +21,7 @@
   <p>
     <a href="assets/hero-4k.png"><img src="assets/lid-dim-demo.gif" width="880" alt="MacBook Pro closing lid while erwache smoothly dims the display to true zero and stays awake"></a>
     <br>
-    <sub>Click the animation for the <a href="assets/hero-4k.png">4K studio render (3840×2160)</a>.</sub>
+    <sub><a href="assets/lid-dim-demo.mp4">Smooth 60 fps video (MP4)</a> · <a href="assets/hero-4k.png">4K studio render (3840×2160)</a></sub>
   </p>
 </div>
 
