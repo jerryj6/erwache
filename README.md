@@ -17,6 +17,10 @@
     <a href="#architecture">Architecture</a> ·
     <a href="CHANGELOG.md">Changelog</a>
   </p>
+
+  <p>
+    <img src="assets/lid-dim-demo.gif" width="840" alt="MacBook Pro closing lid while erwache smoothly dims the display to true zero and stays awake">
+  </p>
 </div>
 
 ## Why it's different
