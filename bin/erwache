@@ -12,8 +12,11 @@
 #                    while locking lowpowermode=0 and disksleep=0.
 #   eco              Always-on Low Power Mode + E-core pinning for quiet/cool
 #                    long-running sessions.
+#   max              Maximum power savings: always-on Low Power Mode, E-core
+#                    pinning + renice +20 on background daemons (keeps processes
+#                    alive while slowing non-essential work down).
+#   boost            Unthrottled max performance (lowpowermode=0, disksleep=0).
 #   normal           Classic keep-awake (no governor, no QoS pinning).
-#   max              Classic max performance (lowpowermode=0, disksleep=0).
 #
 # Configuration:
 #   Run 'erwache --init-config' to generate ~/.config/erwache/config.env.
@@ -27,6 +30,7 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/erwache"
 STATE_FILE="$STATE_DIR/state.json"
 PID_FILE="$STATE_DIR/erwache.pid"
 PINNED_FILE="$STATE_DIR/pinned.pids"
+RENICED_FILE="$STATE_DIR/reniced.pids"
 SENTINEL_BIN="${ERWACHE_SENTINEL_BIN:-$HOME/.local/bin/erwache-lid-sentinel}"
 
 # ------------------------------------------------------------------------------
@@ -190,8 +194,9 @@ PROFILES:
   smart-bat          Like smart, plus LPM on battery for light workloads (bypasses above CPU_BOOST_THRESHOLD)
   compute            E-core bg QoS for thermal headroom, lowpowermode OFF, zero disk sleep
   eco                Always-on Low Power Mode + E-core bg QoS for cool/quiet runtime
+  max                Maximum power savings: always-on LPM, E-core bg QoS + renice +20 (keeps things alive)
+  boost              Unthrottled max performance (lowpowermode OFF, zero disk sleep)
   normal             Classic keep-awake (no governor, no QoS pinning)
-  max                Classic max performance (lowpowermode OFF, zero disk sleep)
 
 OPTIONS:
   DURATION           Optional time limit (e.g. 30m, 2h, 45s, 60). Defaults to indefinite.
@@ -206,8 +211,9 @@ EXAMPLES:
   erwache                    # Adaptive smart mode until Ctrl+C
   erwache smart-bat 4h       # Battery-optimized adaptive mode for 4 hours
   erwache compute            # Full foreground throughput, background pinned to E-cores
-  erwache max 2h             # Unthrottled max performance for 2 hours
-  erwache --dry-run smart    # Inspect what smart mode would target right now
+  erwache max                # Maximum power savings (accepts bg slowdown, keeps alive)
+  erwache boost 2h           # Unthrottled max performance for 2 hours
+  erwache --dry-run max      # Inspect what max power-savings mode would target right now
 EOF
 }
 
@@ -352,34 +358,55 @@ find_denylisted_pids() {
 }
 
 pin_background_daemons() {
+    local do_renice="${1:-0}"
     (( QOS_PINNING == 1 )) || return 0
     command -v /usr/sbin/taskpolicy >/dev/null 2>&1 || return 0
     touch "$PINNED_FILE"
+    (( do_renice == 1 )) && touch "$RENICED_FILE"
 
-    local line pid comm
+    local line pid orig_nice
     while IFS= read -r line; do
         pid="${line%% *}"
         [[ -z "$pid" ]] && continue
-        if grep -qx "$pid" "$PINNED_FILE" 2>/dev/null; then
-            continue
+        if ! grep -qx "$pid" "$PINNED_FILE" 2>/dev/null; then
+            # Pin to Efficiency cores using Darwin background QoS (non-destructive)
+            if sudo /usr/sbin/taskpolicy -b -p "$pid" >/dev/null 2>&1; then
+                echo "$pid" >> "$PINNED_FILE"
+            fi
         fi
-        # Pin to Efficiency cores using Darwin background QoS (non-destructive)
-        if sudo /usr/sbin/taskpolicy -b -p "$pid" >/dev/null 2>&1; then
-            echo "$pid" >> "$PINNED_FILE"
+        if (( do_renice == 1 )) && ! grep -q "^${pid} " "$RENICED_FILE" 2>/dev/null; then
+            orig_nice="$(ps -o ni= -p "$pid" 2>/dev/null | tr -d ' ' || echo "0")"
+            if [[ "$orig_nice" =~ ^-?[0-9]+$ ]] && (( orig_nice < 20 )); then
+                if sudo /usr/bin/renice +20 -p "$pid" >/dev/null 2>&1; then
+                    echo "$pid $orig_nice" >> "$RENICED_FILE"
+                fi
+            fi
         fi
     done < <(find_denylisted_pids)
 }
 
 unpin_tracked_pids() {
-    [[ -f "$PINNED_FILE" ]] || return 0
-    local pid
-    while IFS= read -r pid; do
-        [[ -z "$pid" ]] && continue
-        if kill -0 "$pid" 2>/dev/null; then
-            sudo /usr/sbin/taskpolicy -B -p "$pid" >/dev/null 2>&1 || true
-        fi
-    done < "$PINNED_FILE"
-    rm -f "$PINNED_FILE"
+    if [[ -f "$PINNED_FILE" ]]; then
+        local pid
+        while IFS= read -r pid; do
+            [[ -z "$pid" ]] && continue
+            if kill -0 "$pid" 2>/dev/null; then
+                sudo /usr/sbin/taskpolicy -B -p "$pid" >/dev/null 2>&1 || true
+            fi
+        done < "$PINNED_FILE"
+        rm -f "$PINNED_FILE"
+    fi
+
+    if [[ -f "$RENICED_FILE" ]]; then
+        local pid orig_nice
+        while read -r pid orig_nice; do
+            [[ -z "${pid:-}" || -z "${orig_nice:-}" ]] && continue
+            if kill -0 "$pid" 2>/dev/null; then
+                sudo /usr/bin/renice "$orig_nice" -p "$pid" >/dev/null 2>&1 || true
+            fi
+        done < "$RENICED_FILE"
+        rm -f "$RENICED_FILE"
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -430,10 +457,10 @@ restore_saved() {
 compute_target_lpm() {
     local mode="$1" idle_s="$2" lid_closed="$3" pwr="$4" cpu_pct="$5"
     case "$mode" in
-        eco)
+        eco|max)
             echo 1
             ;;
-        max|compute)
+        boost|compute)
             echo 0
             ;;
         smart)
@@ -489,8 +516,9 @@ while (( i < ${#ARGS[@]} )); do
         smart-bat|--smart-bat)   MODE="smart-bat" ;;
         compute|--compute)       MODE="compute" ;;
         eco|--eco)               MODE="eco" ;;
-        normal|--normal)         MODE="normal" ;;
         max|--max)               MODE="max" ;;
+        boost|--boost)           MODE="boost" ;;
+        normal|--normal)         MODE="normal" ;;
         --dry-run)               DRY_RUN=1 ;;
         --status)                DO_STATUS=1 ;;
         --restore)               DO_RESTORE=1 ;;
@@ -525,8 +553,12 @@ if (( DO_STATUS == 1 )); then
     PWR="$(get_power_source)"
     CPU_P="$(get_cpu_busy_pct)"
     PINNED_CNT=0
+    RENICED_CNT=0
     if [[ -f "$PINNED_FILE" ]]; then
         PINNED_CNT="$(wc -l < "$PINNED_FILE" | tr -d ' ')"
+    fi
+    if [[ -f "$RENICED_FILE" ]]; then
+        RENICED_CNT="$(wc -l < "$RENICED_FILE" | tr -d ' ')"
     fi
     echo "=== erwache Power Status ==="
     echo "Power Source:   $PWR | Lid Closed: $([[ $LID_C -eq 1 ]] && echo yes || echo no) | Idle: ${IDLE_S}s | CPU Busy: ${CPU_P}%"
@@ -535,7 +567,7 @@ if (( DO_STATUS == 1 )); then
     echo "System Sleep:   Battery: ${ORIG_BAT_SLEEP}m | AC: ${ORIG_AC_SLEEP}m"
     echo "Disk Sleep:     Battery: ${ORIG_BAT_DISKSLEEP}m | AC: ${ORIG_AC_DISKSLEEP}m"
     echo "Low Power Mode: Battery: $ORIG_BAT_LPM | AC: $ORIG_AC_LPM"
-    echo "E-Core Pinned:  $PINNED_CNT PIDs"
+    echo "E-Core Pinned:  $PINNED_CNT PIDs (reniced: $RENICED_CNT)"
     if [[ -f "$CONFIG_FILE" ]]; then
         echo "Config File:    $CONFIG_FILE"
     else
@@ -560,8 +592,8 @@ if (( DRY_RUN == 1 )); then
     echo "State:       power=$PWR lid_closed=$LID_C idle=${IDLE_S}s cpu_busy=${CPU_P}%"
     echo "Target LPM:  ${TARGET_LPM:-unchanged}"
     echo "Lid Dimming: $([[ $LID_SENTINEL -eq 1 ]] && echo "on (${LID_OPEN_DEG}° -> ${LID_CLOSED_DEG}°, rate ${LID_GLIDE_RATE})" || echo "off")"
-    echo "QoS Pinning: $([[ $QOS_PINNING -eq 1 ]] && echo "on (taskpolicy -b)" || echo "off")"
-    if [[ "$MODE" != "normal" && "$MODE" != "max" && "$QOS_PINNING" -eq 1 ]]; then
+    echo "QoS Pinning: $([[ $QOS_PINNING -eq 1 ]] && { [[ "$MODE" == "max" ]] && echo "on (taskpolicy -b + renice +20)" || echo "on (taskpolicy -b)"; } || echo "off")"
+    if [[ "$MODE" != "normal" && "$MODE" != "boost" && "$QOS_PINNING" -eq 1 ]]; then
         echo "Matched background PIDs:"
         MATCHES="$(find_denylisted_pids || true)"
         if [[ -n "$MATCHES" ]]; then
@@ -639,7 +671,7 @@ cat > "$STATE_FILE" << EOF
 }
 EOF
 echo "$$" > "$PID_FILE"
-rm -f "$PINNED_FILE"
+rm -f "$PINNED_FILE" "$RENICED_FILE"
 
 IS_ACTIVE_SESSION=1
 
@@ -657,11 +689,11 @@ fi
 # ------------------------------------------------------------------------------
 CURRENT_LPM=""
 case "$MODE" in
-    max|compute)
+    boost|compute)
         sudo /usr/bin/pmset -a disablesleep 1 sleep 0 displaysleep 0 disksleep 0 lowpowermode 0
         CURRENT_LPM=0
         ;;
-    eco)
+    eco|max)
         sudo /usr/bin/pmset -a disablesleep 1 sleep 0 displaysleep 0 lowpowermode 1
         CURRENT_LPM=1
         ;;
@@ -689,8 +721,10 @@ fi
 # ------------------------------------------------------------------------------
 START_EPOCH="$(date +%s)"
 while true; do
-    if [[ "$MODE" == "smart" || "$MODE" == "smart-bat" || "$MODE" == "compute" || "$MODE" == "eco" ]]; then
-        pin_background_daemons
+    if [[ "$MODE" == "max" ]]; then
+        pin_background_daemons 1
+    elif [[ "$MODE" == "smart" || "$MODE" == "smart-bat" || "$MODE" == "compute" || "$MODE" == "eco" ]]; then
+        pin_background_daemons 0
     fi
 
     if [[ "$MODE" == "smart" || "$MODE" == "smart-bat" ]]; then

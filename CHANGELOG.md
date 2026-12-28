@@ -5,8 +5,8 @@ All notable changes to **erwache** are documented in this file.
 ## [2.0.0] - 2026-12-27
 
 ### Added
-- **Adaptive Power Governor:** New default `smart` profile alongside `smart-bat`, `compute`, and `eco` (preserving `normal` and `max`). Monitors `HIDIdleTime`, `AppleClamshellState`, AC/battery source, and CPU load to dynamically toggle `lowpowermode` without choking heavy foreground workloads.
-- **Non-Destructive E-Core QoS Pinning:** Uses Darwin `taskpolicy -b` / `-B` to steer background daemons onto Efficiency cores (no `SIGSTOP` deadlocks) and records every touched PID in `~/.local/state/erwache/pinned.pids` so exit and `--restore` reverse every change.
+- **Adaptive Power Governor:** New default `smart` profile alongside `smart-bat`, `compute`, `eco`, `max` (maximum power savings), `boost` (unthrottled performance), and `normal`. Monitors `HIDIdleTime`, `AppleClamshellState`, AC/battery source, and CPU load to dynamically toggle `lowpowermode` without choking heavy foreground workloads.
+- **Non-Destructive E-Core QoS Pinning & Slowdown:** Uses Darwin `taskpolicy -b` / `-B` to steer background daemons onto Efficiency cores (plus `renice +20` in `max` mode, keeping every process alive) and tracks touched PIDs in `pinned.pids` / `reniced.pids` so exit and `--restore` reverse every change.
 - **Customizable User Config (`~/.config/erwache/config.env`):** Added `--init-config`, `--config PATH`, and [examples/config.env](examples/config.env) for tuning `ALLOWLIST`, `THROTTLE_DENYLIST`, `IDLE_THRESHOLD`, `GOVERNOR_INTERVAL`, `CPU_BOOST_THRESHOLD`, and lid hinge angles.
 - **Dry-Run Preview (`--dry-run`):** Inspects current sensor state, target Low Power Mode decision, and matched background PIDs without modifying system policy.
 - **Tunable Lid Sentinel CLI:** `erwache-lid-sentinel` now accepts `--open-deg`, `--closed-deg`, and `--rate` flags for custom hinge calibration.

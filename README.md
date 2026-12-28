@@ -50,17 +50,19 @@ erwache --init-config   # optional: create ~/.config/erwache/config.env
 | **`smart`** *(default)* | ON when idle ≥ `IDLE_THRESHOLD` or lid closed; OFF while active | Enabled | Daily use — zero active throttling, cuts idle daemon drain |
 | **`smart-bat`** | Same as `smart`, plus ON on battery below `CPU_BOOST_THRESHOLD` | Enabled | Longer unplugged sessions without choking heavy builds |
 | **`compute`** | Always OFF (`disksleep=0`) | Enabled | Sustained foreground CPU/GPU throughput with extra thermal headroom |
-| **`eco`** | Always ON | Enabled | Cool, quiet overnight or background server sessions |
+| **`eco`** | Always ON | `taskpolicy -b` | Cool, quiet overnight or background server sessions |
+| **`max`** | Always ON | `taskpolicy -b` + `renice +20` | Maximum power savings — slows background daemons while keeping everything alive |
+| **`boost`** | Always OFF (`disksleep=0`) | Disabled | Unthrottled maximum performance |
 | **`normal`** | Unchanged | Disabled | Classic keep-awake (`pmset` + `caffeinate`) |
-| **`max`** | Always OFF (`disksleep=0`) | Disabled | Classic unthrottled maximum performance |
 
 ```sh
 erwache                     # Adaptive smart mode until Ctrl+C
 erwache smart-bat 4h        # Battery-tuned adaptive mode for 4 hours
 erwache compute             # Full foreground speed, background pinned to E-cores
 erwache eco                 # Cool/quiet always-LPM + E-core pinning
-erwache max 2h              # Unthrottled max performance for 2 hours
-erwache --dry-run smart     # Preview target LPM state & matched PIDs without changing anything
+erwache max                 # Maximum power savings (accepts bg slowdown, keeps alive)
+erwache boost 2h            # Unthrottled max performance for 2 hours
+erwache --dry-run max       # Preview target LPM state & matched PIDs without changing anything
 erwache --status            # Show power source, lid/idle state, CPU %, pinned PIDs, and pmset state
 erwache --restore           # Emergency reset: restores saved pmset state and unpins tracked PIDs
 ```
