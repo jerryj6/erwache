@@ -592,7 +592,13 @@ if (( DRY_RUN == 1 )); then
     echo "State:       power=$PWR lid_closed=$LID_C idle=${IDLE_S}s cpu_busy=${CPU_P}%"
     echo "Target LPM:  ${TARGET_LPM:-unchanged}"
     echo "Lid Dimming: $([[ $LID_SENTINEL -eq 1 ]] && echo "on (${LID_OPEN_DEG}° -> ${LID_CLOSED_DEG}°, rate ${LID_GLIDE_RATE})" || echo "off")"
-    echo "QoS Pinning: $([[ $QOS_PINNING -eq 1 ]] && { [[ "$MODE" == "max" ]] && echo "on (taskpolicy -b + renice +20)" || echo "on (taskpolicy -b)"; } || echo "off")"
+    if [[ "$MODE" == "normal" || "$MODE" == "boost" || "$QOS_PINNING" -ne 1 ]]; then
+        echo "QoS Pinning: off"
+    elif [[ "$MODE" == "max" ]]; then
+        echo "QoS Pinning: on (taskpolicy -b + renice +20)"
+    else
+        echo "QoS Pinning: on (taskpolicy -b)"
+    fi
     if [[ "$MODE" != "normal" && "$MODE" != "boost" && "$QOS_PINNING" -eq 1 ]]; then
         echo "Matched background PIDs:"
         MATCHES="$(find_denylisted_pids || true)"
